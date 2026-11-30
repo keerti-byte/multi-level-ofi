@@ -19,7 +19,7 @@ if not files:
 runs = []
 for f in files:
     d = json.load(open(f))
-    runs.append({"file": f, "test_day": d["args"].get("test_day"), "mode": d["args"].get("horizon_mode", "ticks"),
+    runs.append({"file": f, "test_day": d["args"].get("test_day"), "seed": d["args"].get("seed"), "mode": d["args"].get("horizon_mode", "ticks"),
                  "horizons": d["args"]["horizons"], "res": {r["n_levels"]: r for r in d["results"]}})
 
 horizons = runs[0]["horizons"]
@@ -44,6 +44,6 @@ for key, label in (("lstm_r2", "LSTM"), ("mlp_r2", "MLP baseline (window-summed 
             print(f"{'  runs >0':<14}" + "".join(f"{int((gain[:, j] > 0).sum()):>10d}/{len(runs):<3d}" for j in range(len(horizons))))
             print("  per-run gain:")
             for r, g in zip(runs, gain):
-                tag = f"test_day={r['test_day']}" if r["test_day"] else r["file"]
+                tag = (f"day {r['test_day']} seed {r['seed']}" if r["test_day"] else r["file"])
                 print(f"    {tag:<22}" + "".join(f"{x:>+14.5f}" for x in g) + f"{g.mean():>+14.5f}")
 print()

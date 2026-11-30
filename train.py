@@ -14,6 +14,7 @@ early stopping (patience 5).
 """
 import argparse
 import json
+import os
 import time
 
 import numpy as np
@@ -165,7 +166,29 @@ def main():
     if args.horizon_mode == "clock":
         args.delta_t_ms = days[0]["delta_t_ms"]
 
-    results = [run_one(days, k, args, args.horizons) for k in levels]
+    # Resume support: after each level setting finishes, save it. If the process is killed (reboot, power loss),
+    # running the same command again skips the settings that already finished.
+    partial_path = args.out + ".partial"
+    sig = {k: v for k, v in vars(args).items() if k not in ("out", "levels_sweep", "n_levels")}
+    done = {}
+    if os.path.exists(partial_path):
+        try:
+            prev = json.load(open(partial_path))
+            if prev.get("sig") == sig:
+                done = {int(r["n_levels"]): r for r in prev["results"]}
+            else:
+                print(f"Ignoring {partial_path}: it was made with different settings.")
+        except (OSError, ValueError, KeyError):
+            print(f"Ignoring unreadable {partial_path}.")
+    results = []
+    for k in levels:
+        if k in done:
+            print(f"\n=== n_levels={k}: reusing the finished result saved in {partial_path}")
+            results.append(done[k])
+        else:
+            results.append(run_one(days, k, args, args.horizons))
+            with open(partial_path, "w") as f:
+                json.dump({"sig": sig, "results": results}, f)
 
     def table(key, label):
         print(f"\n{'levels':<8}" + "".join(f"{hl(args, h):>10}" for h in args.horizons) + f"{'avg':>10}   ({label})")
@@ -184,6 +207,8 @@ def main():
     table("linear_r2", "linear baseline")
     with open(args.out, "w") as f:
         json.dump({"args": vars(args), "results": results}, f, indent=2)
+    if os.path.exists(partial_path):
+        os.remove(partial_path)
     print(f"\nSaved {args.out}")
 
 
