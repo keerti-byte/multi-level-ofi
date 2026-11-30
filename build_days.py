@@ -73,15 +73,25 @@ def engine_command(args):
 def run_one(iso_date, src, args, out_dir, log_dir):
     name = f"{args.symbol}_{iso_date}_orderbook_{args.levels}.csv"
     final = os.path.join(out_dir, name)
-    part = final + ".part"
-    if os.path.exists(final) and os.path.getsize(final) > 0:
+    final_t = os.path.join(out_dir, f"{args.symbol}_{iso_date}_times.txt")
+    part, part_t = final + ".part", final_t + ".part"
+    kind, prefix = engine_command(args)
+    done = os.path.exists(final) and os.path.getsize(final) > 0
+    if kind == "cpp":                      # the C++ engine also writes per-row timestamps
+        done = done and os.path.exists(final_t)
+    if done:
         return iso_date, final, "skipped (already built)"
     os.makedirs(out_dir, exist_ok=True)
-    kind, prefix = engine_command(args)
     cmd = prefix + [
         "--input", src, "--output", part,
         "--symbol", args.symbol, "--levels", str(args.levels),
     ]
+    if kind == "cpp":
+        cmd += ["--times", part_t]
+        if args.collapse_ts:
+            cmd += ["--collapse-ts"]
+        if args.drop_crossed:
+            cmd += ["--drop-crossed"]
     if args.max_messages:
         cmd += ["--max-messages", str(args.max_messages)]
         if kind == "cpp":
@@ -94,8 +104,13 @@ def run_one(iso_date, src, args, out_dir, log_dir):
         lf.write("CMD: " + " ".join(cmd) + "\n\n")
         lf.flush()
         rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
-    if rc != 0 or not os.path.exists(part) or os.path.getsize(part) == 0:
+    if rc != 0:
         raise RuntimeError(f"{iso_date}: reconstruct failed (exit {rc}); see {log}")
+    if not os.path.exists(part) or os.path.getsize(part) == 0:
+        raise RuntimeError(f"{iso_date}: the engine finished but wrote no rows - wrong --symbol, or "
+                           f"--drop-crossed removed everything; see {log}")
+    if kind == "cpp":
+        os.replace(part_t, final_t)
     os.replace(part, final)
     return iso_date, final, f"built in {(time.time() - t0) / 60:.1f} min"
 
@@ -118,6 +133,9 @@ def main():
     ap.add_argument("--engine", choices=["auto", "cpp", "python"], default="auto",
                     help="auto = C++ if ./itch2lobster exists, else the Python script")
     ap.add_argument("--cpp-binary", default="./itch2lobster")
+    ap.add_argument("--collapse-ts", action="store_true",
+                    help="C++ engine: keep only the last row among events sharing a timestamp (Kolm et al. 2023, App. A)")
+    ap.add_argument("--drop-crossed", action="store_true", help="C++ engine: drop rows whose best bid is above the best ask")
     ap.add_argument("--reconstruct-script", default="reconstruct_lobster_book.py")
     ap.add_argument("--days", nargs="*", help="only these MMDDYYYY dates")
     ap.add_argument("--jobs", type=int, default=1, help="parallel days (each needs 1 core; RAM is modest)")
@@ -127,6 +145,11 @@ def main():
 
     kind, _ = engine_command(args)
     print(f"Engine: {kind}")
+    if kind != "cpp" and (args.collapse_ts or args.drop_crossed):
+        sys.exit("--collapse-ts / --drop-crossed need the C++ engine (build itch2lobster first).")
+    if kind == "cpp" and not (args.collapse_ts or args.drop_crossed):
+        print("Note: building WITHOUT --collapse-ts / --drop-crossed (one row per book event). "
+              "For the Kolm et al. preprocessing add both flags and use a fresh --out-dir.")
     if not os.path.isdir(args.itch_dir):
         sys.exit(f"Missing {args.itch_dir}. Run download_itch.py first.")
     days = find_days(args.itch_dir, set(args.days) if args.days else None)
@@ -166,8 +189,13 @@ def main():
     for i, fn in enumerate(all_raw, start=1):
         dst = os.path.join(args.out_dir, f"day_{i}.csv")
         link_or_copy(os.path.join(raw_dir, fn), dst)
+        tsrc = os.path.join(raw_dir, fn.replace(f"_orderbook_{args.levels}.csv", "_times.txt"))
+        has_times = os.path.exists(tsrc)
+        if has_times:
+            link_or_copy(tsrc, os.path.join(args.out_dir, f"day_{i}.times"))
         date = fn.split("_")[1]
-        manifest[f"day_{i}.csv"] = {"date": date, "source": fn, "rows": count_rows(dst)}
+        manifest[f"day_{i}.csv"] = {"date": date, "source": fn, "rows": count_rows(dst), "times": has_times,
+                                    "collapse_ts": bool(args.collapse_ts), "drop_crossed": bool(args.drop_crossed)}
     with open(os.path.join(args.out_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
 

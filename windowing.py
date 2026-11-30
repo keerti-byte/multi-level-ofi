@@ -4,6 +4,10 @@ Day-safe windowing without materialising every window.
 A sample at row t uses features[t-L+1 .. t] and target[t] (all horizons), and is valid only if
 t-L+1 >= 0 and t+max_h <= M-1 *inside its own segment* (a segment = one trading day, or one
 row-slice of a day). Segments are concatenated, but valid indices never span two of them.
+
+Clock-time mode: a segment may carry a boolean "valid" array (same length as its rows). Then a sample is
+valid exactly where valid[t] is True (and t-L+1 >= 0); max_h is ignored. Used when targets are defined on
+wall-clock horizons and the first/last minutes of the day are excluded.
 """
 from typing import List, Sequence
 
@@ -22,9 +26,15 @@ class WindowDataset:
             M = len(s["features"])
             feats.append(s["features"])
             targs.append(s["targets"])
-            k = n_valid(M, lookback, max_h)
-            if k:
-                idx.append(off + np.arange(lookback - 1, lookback - 1 + k))
+            v = s.get("valid")
+            if v is None:
+                k = n_valid(M, lookback, max_h)
+                local = np.arange(lookback - 1, lookback - 1 + k)
+            else:
+                local = np.flatnonzero(v)
+                local = local[local >= lookback - 1]
+            if len(local):
+                idx.append(off + local)
             off += M
         self.F = np.concatenate(feats) if feats else np.zeros((0, 1), np.float32)
         self.Y = np.concatenate(targs) if targs else np.zeros((0, 1), np.float32)
@@ -63,8 +73,9 @@ class Scaler:
         self.clip = clip
 
     def fit(self, train_segments: Sequence[dict]):
-        F = np.concatenate([s["features"] for s in train_segments]).astype(np.float64)
-        Y = np.concatenate([s["targets"] for s in train_segments]).astype(np.float64)
+        rows = lambda s: slice(None) if s.get("valid") is None else s["valid"]
+        F = np.concatenate([s["features"][rows(s)] for s in train_segments]).astype(np.float64)
+        Y = np.concatenate([s["targets"][rows(s)] for s in train_segments]).astype(np.float64)
         self.f_mean, self.f_std = F.mean(0), np.maximum(F.std(0), 1e-8)
         self.y_mean = np.nanmean(Y, axis=0)
         self.y_std = np.maximum(np.nanstd(Y, axis=0), 1e-8)
@@ -77,7 +88,10 @@ class Scaler:
             if self.clip:
                 f = np.clip(f, -self.clip, self.clip)
             y = (s["targets"] - self.y_mean) / self.y_std
-            out.append({"features": f.astype(np.float32), "targets": y.astype(np.float32)})
+            seg = {"features": f.astype(np.float32), "targets": y.astype(np.float32)}
+            if s.get("valid") is not None:
+                seg["valid"] = s["valid"]
+            out.append(seg)
         return out
 
     def inverse_y(self, y):
@@ -114,7 +128,11 @@ def split_rows(days: List[dict], fracs=(0.7, 0.1, 0.2)):
     for d in days:
         M = len(d["features"])
         a, b = int(M * fracs[0]), int(M * (fracs[0] + fracs[1]))
-        cut = lambda lo, hi: {"features": d["features"][lo:hi], "targets": d["targets"][lo:hi]}
+        def cut(lo, hi, d=d):
+            seg = {"features": d["features"][lo:hi], "targets": d["targets"][lo:hi]}
+            if d.get("valid") is not None:
+                seg["valid"] = d["valid"][lo:hi]
+            return seg
         tr.append(cut(0, a)); va.append(cut(a, b)); te.append(cut(b, M))
     return tr, va, te
 

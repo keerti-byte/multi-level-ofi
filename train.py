@@ -8,6 +8,8 @@ early stopping (patience 5).
 
     python train.py --data-dir data --day-pattern "day_{}.csv" --levels-sweep 1,5 --epochs 10 --batch-size 512
     python train.py --data-dir data --n-levels 5 --max-rows 200000          # quick look
+    # paper-style evaluation (needs day_N.times from build_days.py): 10 clock-time horizons, 0.2..2.0 average price changes
+    python train.py --data-dir data_paper --horizon-mode clock --lookback 100 --levels-sweep 10 --epochs 20
     python train.py --data-dir data --levels-sweep 1,5 --skip-lstm          # linear baseline only (no TF)
 """
 import argparse
@@ -41,12 +43,18 @@ def linear_baseline(ds_tr, ds_te, y_std, y_mean):
     return r2_score(ds_te.all_targets(), Xte @ beta)
 
 
+def hl(args, h):
+    """Horizon label: '10t' for tick horizons, '0.4dt' for clock horizons (fractions of an average price change)."""
+    return f"{h:g}dt" if args.horizon_mode == "clock" else f"{h}t"
+
+
 def run_one(days, k, args, horizons):
-    sub = [{"features": d["features"][:, :k], "targets": d["targets"]} for d in days]
+    sub = [{"features": d["features"][:, :k], "targets": d["targets"], **({"valid": d["valid"]} if "valid" in d else {})}
+           for d in days]
     tr, va, te, desc = make_splits(sub, args.test_day)
     print(f"\n=== n_levels={k} | {desc}")
     sc = Scaler(clip=args.clip).fit(tr)
-    max_h = max(horizons)
+    max_h = 0 if args.horizon_mode == "clock" else max(horizons)    # clock mode uses the validity mask instead
     tr_s, va_s, te_s = sc.apply(tr), sc.apply(va), sc.apply(te)
     ds_tr_full = WindowDataset(tr_s, args.lookback, max_h)          # linear baseline always uses all windows
     ds_tr = WindowDataset(tr_s, args.lookback, max_h, stride=args.train_stride)
@@ -59,7 +67,7 @@ def run_one(days, k, args, horizons):
 
     out = {"n_levels": k, "samples": [len(ds_tr), len(ds_va), len(ds_te)]}
     out["linear_r2"] = linear_baseline(ds_tr_full, ds_te, sc.y_std, sc.y_mean).tolist()
-    print("  linear baseline R^2:", "  ".join(f"{h}t={r:.5f}" for h, r in zip(horizons, out["linear_r2"])))
+    print("  linear baseline R^2:", "  ".join(f"{hl(args, h)}={r:.5f}" for h, r in zip(horizons, out["linear_r2"])) + f"  avg={np.mean(out['linear_r2']):.5f}")
 
     if args.baseline_mlp:
         scales = [int(x) for x in args.mlp_scales.split(",")]
@@ -70,7 +78,7 @@ def run_one(days, k, args, horizons):
                                        epochs=args.mlp_epochs, seed=args.seed)
         out["mlp_r2"] = r2_score(ds_te.all_targets(), pred).tolist()
         out["mlp_epochs_run"], out["mlp_minutes"] = ep_run, (time.time() - t1) / 60
-        print("  MLP baseline R^2:   ", "  ".join(f"{h}t={r:.5f}" for h, r in zip(horizons, out["mlp_r2"])))
+        print("  MLP baseline R^2:   ", "  ".join(f"{hl(args, h)}={r:.5f}" for h, r in zip(horizons, out["mlp_r2"])) + f"  avg={np.mean(out['mlp_r2']):.5f}")
 
     if args.skip_lstm:
         return out
@@ -107,7 +115,7 @@ def run_one(days, k, args, horizons):
     r2 = r2_score(ds_te.all_targets(), pred)
     out.update(lstm_r2=r2.tolist(), epochs_run=epochs_run, best_val_loss=best_val,
                minutes=(time.time() - t0) / 60, backend=backend)
-    print(f"  Out-of-sample R^2 (test, levels 1-{k}, {backend}): " + "  ".join(f"{h}t={r:.5f}" for h, r in zip(horizons, r2)))
+    print(f"  Out-of-sample R^2 (test, levels 1-{k}, {backend}): " + "  ".join(f"{hl(args, h)}={r:.5f}" for h, r in zip(horizons, r2)) + f"  avg={np.mean(r2):.5f}")
     return out
 
 
@@ -117,7 +125,14 @@ def main():
     ap.add_argument("--day-pattern", default="day_{}.csv")
     ap.add_argument("--n-levels", type=int, default=5)
     ap.add_argument("--levels-sweep", default=None, help="e.g. 1,5 -> run each and compare")
-    ap.add_argument("--horizons", type=int, nargs="+", default=[10, 20, 50])
+    ap.add_argument("--horizons", type=int, nargs="+", default=[10, 20, 50], help="tick-mode horizons (events)")
+    ap.add_argument("--horizon-mode", choices=["ticks", "clock"], default="ticks",
+                    help="ticks: horizons are event counts. clock: stock-specific wall-clock horizons "
+                         "(multiples of the average time between mid-price changes), as in Kolm et al. (2023)")
+    ap.add_argument("--n-clock-horizons", type=int, default=10)
+    ap.add_argument("--clock-step", type=float, default=0.2, help="horizon_k = step * k average price changes")
+    ap.add_argument("--latency-ms", type=float, default=10.0, help="clock mode: targets start this many ms after t")
+    ap.add_argument("--trim-minutes", type=float, default=10.0, help="clock mode: skip samples in the first/last N minutes")
     ap.add_argument("--lookback", type=int, default=50)
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-size", type=int, default=512)
@@ -142,20 +157,25 @@ def main():
 
     levels = [int(x) for x in args.levels_sweep.split(",")] if args.levels_sweep else [args.n_levels]
     kmax = max(levels)
-    print(f"Loading days from {args.data_dir} (OFI levels 1..{kmax}, horizons {args.horizons})")
-    days = load_all_days(args.data_dir, args.day_pattern, kmax, args.horizons, args.max_rows)
+    if args.horizon_mode == "clock":
+        args.horizons = [round(args.clock_step * j, 6) for j in range(1, args.n_clock_horizons + 1)]
+    print(f"Loading days from {args.data_dir} (OFI levels 1..{kmax}, {args.horizon_mode} horizons {args.horizons})")
+    days = load_all_days(args.data_dir, args.day_pattern, kmax, args.horizons, args.max_rows,
+                         horizon_mode=args.horizon_mode, latency_ms=args.latency_ms, trim_minutes=args.trim_minutes)
+    if args.horizon_mode == "clock":
+        args.delta_t_ms = days[0]["delta_t_ms"]
 
     results = [run_one(days, k, args, args.horizons) for k in levels]
 
     def table(key, label):
-        print(f"\n{'levels':<8}" + "".join(f"{str(h) + '-tick':>12}" for h in args.horizons) + f"   ({label})")
+        print(f"\n{'levels':<8}" + "".join(f"{hl(args, h):>10}" for h in args.horizons) + f"{'avg':>10}   ({label})")
         for r in results:
-            print(f"{r['n_levels']:<8}" + "".join(f"{v:>12.5f}" for v in r[key]))
+            print(f"{r['n_levels']:<8}" + "".join(f"{v:>10.5f}" for v in r[key]) + f"{np.mean(r[key]):>10.5f}")
         if len(results) > 1:
             base = results[0]
             for r in results[1:]:
                 d = np.array(r[key]) - np.array(base[key])
-                print(f"gain L{r['n_levels']} vs L{base['n_levels']}: " + "  ".join(f"{x:+.5f}" for x in d))
+                print(f"gain L{r['n_levels']} vs L{base['n_levels']}: " + "  ".join(f"{x:+.5f}" for x in d) + f"  avg {d.mean():+.5f}")
 
     if not args.skip_lstm:
         table("lstm_r2", "LSTM")

@@ -11,6 +11,10 @@
 // Empty levels: ask price -9999999999 / bid price 9999999999 with size 0 (same convention as the
 // Python reconstructor this replaces; downstream code treats |price| >= 999,999,000 as "empty").
 //
+// --collapse-ts / --drop-crossed reproduce the LOBSTER preprocessing of Kolm, Turiel & Westray (2023): keep the
+// last row among events sharing a timestamp, then drop crossed quotes. --times FILE writes one timestamp
+// (nanoseconds since midnight) per output row.
+//
 // The whole-day book is maintained from the first message, but rows are only written inside
 // the window (default 09:30:00-16:00:00 ET). Use --all-day to write every event.
 //
@@ -140,47 +144,73 @@ struct Writer {
     std::vector<char> buf;
     int levels = 10;
     uint64_t rows = 0;
+    // Optional preprocessing (as in Kolm, Turiel & Westray 2023, Appendix A):
+    bool collapse = false;       // keep only the LAST row among consecutive events with the same timestamp
+    bool drop_crossed = false;   // drop rows whose best bid is above the best ask
+    uint64_t n_collapsed = 0, n_crossed = 0;
+    bool has_pending = false, pend_crossed = false;
+    uint64_t pend_ts = 0;
+    std::string pend;
     Writer() { buf.reserve(1 << 20); }
 
-    void put(int64_t v) {
+    static void put(std::string& s, int64_t v) {
         char tmp[24];
         auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
-        buf.insert(buf.end(), tmp, r.ptr);
+        s.append(tmp, r.ptr);
     }
-    void row(const Book& b, uint64_t ts_ns) {
+    void format(const Book& b, std::string& s, bool& crossed) const {
+        s.clear();
         auto ia = b.asks.begin();
         auto ib = b.bids.begin();
+        crossed = !b.asks.empty() && !b.bids.empty() && b.bids.begin()->first > b.asks.begin()->first;
         for (int l = 0; l < levels; l++) {
-            if (l) buf.push_back(',');
-            if (ia != b.asks.end()) { put(ia->first); buf.push_back(','); put(ia->second); ++ia; }
-            else { put(-9999999999LL); buf.push_back(','); put(0); }
-            buf.push_back(',');
-            if (ib != b.bids.end()) { put(ib->first); buf.push_back(','); put(ib->second); ++ib; }
-            else { put(9999999999LL); buf.push_back(','); put(0); }
+            if (l) s.push_back(',');
+            if (ia != b.asks.end()) { put(s, ia->first); s.push_back(','); put(s, ia->second); ++ia; }
+            else { put(s, -9999999999LL); s.push_back(','); put(s, 0); }
+            s.push_back(',');
+            if (ib != b.bids.end()) { put(s, ib->first); s.push_back(','); put(s, ib->second); ++ib; }
+            else { put(s, 9999999999LL); s.push_back(','); put(s, 0); }
         }
-        buf.push_back('\n');
-        if (times) fprintf(times, "%llu\n", (unsigned long long)ts_ns);
+        s.push_back('\n');
+    }
+    void commit() {
+        if (!has_pending) return;
+        has_pending = false;
+        if (drop_crossed && pend_crossed) { n_crossed++; return; }
+        buf.insert(buf.end(), pend.begin(), pend.end());
+        if (times) fprintf(times, "%llu\n", (unsigned long long)pend_ts);
         rows++;
         if (buf.size() > (1u << 20) - 4096) flush();
+    }
+    void row(const Book& b, uint64_t ts_ns) {
+        if (collapse && has_pending) {
+            if (ts_ns == pend_ts) n_collapsed++;      // same timestamp: the new state replaces the pending one
+            else commit();
+        }
+        format(b, pend, pend_crossed);
+        pend_ts = ts_ns;
+        has_pending = true;
+        if (!collapse) commit();
     }
     void flush() {
         if (!buf.empty()) fwrite(buf.data(), 1, buf.size(), out);
         buf.clear();
     }
+    void finish() { commit(); flush(); }
 };
 
 static void usage() {
     fprintf(stderr,
             "usage: itch2lobster --input FILE|- --output FILE|- --symbol AAPL [--levels 10]\n"
             "       [--start-sec 34200] [--end-sec 57600] [--all-day] [--max-messages N]\n"
-            "       [--progress-every N] [--times FILE]\n");
+            "       [--progress-every N] [--times FILE] [--collapse-ts] [--drop-crossed]\n");
 }
 
 int main(int argc, char** argv) {
     std::string in, outp, sym, times_path;
     int levels = 10;
     double start_sec = 34200.0, end_sec = 57600.0;
-    bool all_day = false;
+    bool all_day = false, collapse = false, drop_crossed = false;
     uint64_t max_msgs = 0, progress = 100000000ULL;
 
     for (int i = 1; i < argc; i++) {
@@ -199,6 +229,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-messages") max_msgs = strtoull(next(), nullptr, 10);
         else if (a == "--progress-every") progress = strtoull(next(), nullptr, 10);
         else if (a == "--times") times_path = next();
+        else if (a == "--collapse-ts") collapse = true;
+        else if (a == "--drop-crossed") drop_crossed = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", a.c_str()); usage(); return 1; }
     }
@@ -216,6 +248,8 @@ int main(int argc, char** argv) {
 
     Writer w;
     w.levels = levels;
+    w.collapse = collapse;
+    w.drop_crossed = drop_crossed;
     w.out = (outp == "-") ? stdout : fopen(outp.c_str(), "wb");
     if (!w.out) { fprintf(stderr, "cannot write %s\n", outp.c_str()); return 1; }
     if (!times_path.empty()) w.times = fopen(times_path.c_str(), "w");
@@ -287,7 +321,7 @@ int main(int argc, char** argv) {
         if (all_day || (ts >= t_start && ts <= t_end)) w.row(book, ts);
     }
 
-    w.flush();
+    w.finish();
     if (w.out != stdout) fclose(w.out);
     if (w.times) fclose(w.times);
     gzclose(rd.f);
@@ -296,6 +330,9 @@ int main(int argc, char** argv) {
             (unsigned long long)nmsg, (unsigned long long)n_sym, sym.c_str(), (unsigned long long)w.rows);
     fprintf(stderr, " (unknown order refs: %llu, malformed: %llu)\n",
             (unsigned long long)n_unknown_ref, (unsigned long long)n_malformed);
+    if (collapse || drop_crossed)
+        fprintf(stderr, "Preprocessing: %llu rows collapsed (same timestamp), %llu crossed rows dropped\n",
+                (unsigned long long)w.n_collapsed, (unsigned long long)w.n_crossed);
     if (rd.stream_error) return 4;
     if (target < 0) {
         fprintf(stderr, "ERROR: symbol %s not found in any stock-directory (R) message.\n", sym.c_str());

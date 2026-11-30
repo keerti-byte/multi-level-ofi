@@ -19,6 +19,7 @@ A, B = (json.load(open(f)) for f in (args.a, args.b))
 ra = {r["n_levels"]: r for r in A["results"]}
 rb = {r["n_levels"]: r for r in B["results"]}
 hz = B["args"]["horizons"]
+lab = (lambda h: f"{h:g}dt") if B["args"].get("horizon_mode") == "clock" else (lambda h: f"{h}-tick")
 common = sorted(set(ra) & set(rb))
 if not common:
     raise SystemExit("No level setting appears in both files.")
@@ -26,7 +27,7 @@ for f, d in ((args.a, A), (args.b, B)):
     a = d["args"]
     print(f"{f}: epochs cap {a['epochs']}, seed {a['seed']}, test_day {a.get('test_day')}, "
           f"train_stride {a.get('train_stride')}")
-print(f"\n{'levels':<8}{'':<10}" + "".join(f"{str(h) + '-tick':>12}" for h in hz) + f"{'epochs run':>14}{'best val':>11}")
+print(f"\n{'levels':<8}{'':<10}" + "".join(f"{lab(h):>12}" for h in hz) + f"{'epochs run':>14}{'best val':>11}")
 for lv in common:
     x, y = ra[lv], rb[lv]
     print(f"{lv:<8}{'file A':<10}" + "".join(f"{v:>12.5f}" for v in x[args.key]) + f"{x.get('epochs_run', ''):>14}{x.get('best_val_loss', 0):>11.4f}")

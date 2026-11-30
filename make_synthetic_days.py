@@ -40,4 +40,8 @@ if __name__ == "__main__":
     os.makedirs(a.out_dir, exist_ok=True)
     for d in range(1, a.days + 1):
         np.savetxt(os.path.join(a.out_dir, f"day_{d}.csv"), make_book(a.rows, seed=d), fmt="%d", delimiter=",")
+        # per-row timestamps (ns since midnight) spread over the 09:30-16:00 session, for clock-time horizons
+        gaps = np.random.default_rng(1000 + d).exponential(1.0, a.rows)
+        ts = (34_200e9 + np.cumsum(gaps) / gaps.sum() * 23_400e9 * 0.999).astype(np.int64)
+        np.savetxt(os.path.join(a.out_dir, f"day_{d}.times"), ts, fmt="%d")
     print(f"Wrote {a.days} files to {a.out_dir}")

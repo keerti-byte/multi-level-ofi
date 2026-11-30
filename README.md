@@ -1,11 +1,64 @@
 # Multi-level order flow imbalance for mid-price forecasting
 
+Partial replication and extension of Kolm, Turiel & Westray, *Deep Order Flow Imbalance: Extracting Alpha at Multiple
+Horizons from the Limit Order Book* (Mathematical Finance, 2023). Their study uses 115 NASDAQ stocks and always feeds
+10 levels; this repo adds a depth sweep (does using levels 1..K help?) and baselines, on a few stocks so far.
+
 Does order-flow imbalance (OFI) from deeper levels of the limit order book improve short-horizon
 mid-price forecasts beyond level-1 OFI? This repo reconstructs NASDAQ order books from raw
 TotalView-ITCH 5.0 data, computes per-level OFI (Cont, Kukanov & Stoikov), and compares a single-layer LSTM
 trained on level-1 OFI against one trained on levels 1-5, at 10 / 20 / 50-tick horizons.
 
-## Preliminary results
+## Results (paper-style protocol)
+
+Setup: AAPL, five NASDAQ sample days, ITCH rebuilt to LOBSTER format with same-timestamp rows collapsed and crossed
+quotes dropped (`build_days.py --collapse-ts --drop-crossed`); 10 clock-time horizons of 0.2..2.0 x dt (dt = 0.19 s,
+from N = 124,882 mid-price changes/day), target = mid(t+h) - mid(t+10 ms); lookback 100; first/last 10 minutes excluded;
+single-layer LSTM (32 units), every 10th training window, up to 20 epochs with early stopping, seed 42. Each day is the
+unseen test day in turn (leave-one-day-out: validation = neighbouring day, training = the other three; early test days
+therefore train on later days). Metric: out-of-sample R^2 against the test-day mean, averaged over the 10 horizons.
+
+| Test day | LSTM gain from 10 levels vs 1 level (avg R^2) |
+|---|---|
+| 2019-01-30 | +0.0037 |
+| 2019-03-27 | +0.0051 |
+| 2019-07-30 | **-0.0023** |
+| 2019-10-30 | +0.0015 |
+| 2019-12-30 | +0.0047 |
+| **mean** | **+0.0025** |
+
+Five-day mean R^2: **LSTM 0.0026 with 1 level, 0.0051 with 10 levels** (about 2x); linear baseline -0.0008 at both
+(no skill, no gain from depth). By horizon (mean over days; 1 level -> 10 levels): 0.2 dt 0.0010 -> 0.0033,
+1.0 dt 0.0013 -> 0.0041, 2.0 dt 0.0007 -> 0.0038.
+
+- The gain is positive on 4 of 5 days at most horizons and on all 5 days at the three shortest horizons. On 2019-07-30 it is
+  positive at 0.2-0.6 dt and negative at 0.8 dt and beyond (that day was also the weakest in the original setup).
+- Spread across days is large: per-horizon gain std is 0.001 (0.2 dt) to 0.004 (2.0 dt) against a mean of about 0.0025,
+  so the evidence is strongest at short horizons and weak at long ones. One seed per day, no confidence intervals yet.
+- Absolute R^2 is small (about 0.5% with 10 levels). The paper reports about 1.35% for its LSTM at the peak, averaged over
+  115 stocks; its AAPL value is not stated in the text (about 1.1% by my reading of its regression table). Our R^2 peaks near
+  1.2-1.4 dt and is lower at 2.0 dt, whereas the paper's curve rises to about 2 and then declines; with this noise that
+  difference may not be meaningful.
+
+### Which processing choices mattered? (test day 2019-12-30)
+
+| Setup | Linear baseline, 1 level (avg R^2) | LSTM 1 level -> 10 levels |
+|---|---|---|
+| Original: event horizons 10/20/50, uncleaned rows, targets start at t | 0.0147 | (5 levels: 0.06-0.10 at 10-50 ticks) |
+| + collapse same-timestamp rows, drop crossed quotes | 0.0147 | not run |
+| Clock-time horizons, lookback 100, **no** latency buffer | 0.0069 | 0.0391 -> 0.0600 |
+| **Paper-style: clock horizons + 10 ms latency buffer** | **0.0006** | **0.0029 -> 0.0076** |
+
+Collapsing rows and dropping crossed quotes changed nothing for this data. The 10 ms latency buffer removed about 90%
+of the score: most of the original R^2 came from moves within a few milliseconds of an order-book event, which could
+not be traded. Depth still helps the LSTM with the buffer (about 2.6x on this day), but the absolute gain is much smaller
+(+0.0047 vs +0.0208). A multi-scale MLP on window-summed OFI (sums over the last 100/50/20/10/5/2 events, with the buffer)
+shows no benefit from depth on this day (0.0031 -> 0.0034), so what the LSTM extracts from deeper levels is not captured by
+windowed sums.
+
+## Earlier results (original setup - inflated, see above)
+
+*These use event-count horizons and no latency buffer, so absolute R^2 is not comparable with the paper or with the section above.*
 
 AAPL, five NASDAQ sample days (2019-01-30, 03-27, 07-30, 10-30, 12-30), chronological whole-day split:
 train = first three days, validation = 10-30, **test = 12-30 only**. Out-of-sample R^2 on the test day for an LSTM
@@ -65,10 +118,25 @@ net (64-32 hidden units) on OFI summed over the last 50 ticks only; `MLP-multi` 
   gain from depth. The LSTM keeps a moderate extra edge that these few hand-picked time scales do not capture.
   The MLP scales were not tuned and the LSTM was capped at 8 epochs, so the size of that remaining gap is uncertain.
 
-**Limitations:** a single stock; one training seed per test day; all runs used the 8-epoch cap, so training may not
-have converged; early test days train on later days (blocked cross-validation, not walk-forward). Treat this as a
-first result, not a general finding.
+**Training length check.** All LSTM tables above used an 8-epoch cap. Re-running two test days with up to 20 epochs
+(early stopping, patience 5) raised R^2 slightly and kept the depth gain positive and a little larger:
 
+<<<<<<< HEAD
+=======
+| Test day | Levels | 8 epochs (10 / 20 / 50 ticks) | up to 20 epochs | stopped at |
+|---|---|---|---|---|
+| 2019-12-30 | 1 | 0.0600 / 0.0588 / 0.0512 | identical | epoch 8 (early stop) |
+| 2019-12-30 | 5 | 0.0962 / 0.0919 / 0.0724 | 0.1031 / 0.0971 / 0.0757 | all 20 epochs |
+| 2019-03-27 | 1 | 0.0461 / 0.0581 / 0.0361 | 0.0492 / 0.0606 / 0.0383 | epoch 15 (early stop) |
+| 2019-03-27 | 5 | 0.0808 / 0.0904 / 0.0586 | 0.0858 / 0.0965 / 0.0614 | epoch 16 (early stop) |
+
+So the 8-epoch numbers understate LSTM R^2 by roughly 0.002-0.007 (about 4-7%); use `--epochs 20` for new runs.
+
+**Limitations:** a single stock; one training seed per test day; the main tables use the 8-epoch cap (see the check
+above); early test days train on later days (blocked cross-validation, not walk-forward). Treat this as a first
+result, not a general finding.
+
+>>>>>>> 4cddefd (Paper-style results: clock horizons, latency buffer, five test days)
 ## Pipeline
 
 ```
@@ -102,14 +170,14 @@ python validate_days.py --data-dir data
 # experiments
 python train.py --data-dir data --levels-sweep 1,5 --skip-lstm            # linear baseline, seconds
 for s in 1 2 3; do
-  python train.py --data-dir data --levels-sweep 1,5 --epochs 8 --batch-size 1024 \
+  python train.py --data-dir data --levels-sweep 1,5 --epochs 20 --batch-size 1024 \
       --train-stride 10 --val-stride 10 --seed $s --out results_$s.json
 done
 python summarize_results.py
 
 # does it hold on other test days? (leave-one-day-out; --test-day K makes day_K the unseen test day)
 for d in 1 2 3 4; do
-  python train.py --data-dir data --levels-sweep 1,5 --epochs 8 --batch-size 1024 \
+  python train.py --data-dir data --levels-sweep 1,5 --epochs 20 --batch-size 1024 \
       --train-stride 10 --val-stride 10 --seed 1 --test-day $d --out results_day$d.json
 done
 python summarize_results.py results_day*.json
@@ -125,6 +193,33 @@ Quick smoke test without any real data: `python make_synthetic_days.py --out-dir
 `python train.py --data-dir data_synth --levels-sweep 1,5 --epochs 1 --max-rows 8000`.
 
 `--backend torch|tf|auto` picks the LSTM implementation (TensorFlow has no wheels for Python 3.14).
+
+## Matching the paper's protocol (clock-time horizons, preprocessing)
+
+The default pipeline (event-count horizons, one row per book event) differs from Kolm et al. in ways that can inflate
+R^2. The options below reproduce their setup. This needs per-row timestamps, so rebuild the days with the C++ engine
+into a fresh folder (older `data/` files have no timestamps):
+
+```bash
+python build_days.py --collapse-ts --drop-crossed --out-dir data_paper --jobs 3   # writes day_N.csv + day_N.times
+python validate_days.py --data-dir data_paper
+python train.py --data-dir data_paper --horizon-mode clock --lookback 100 --levels-sweep 10 \
+    --epochs 20 --batch-size 256 --train-stride 10 --val-stride 10 --test-day 5 --out results_clock_day5.json
+```
+
+| Item | Kolm et al. (2023) | This repo with the options above |
+|---|---|---|
+| Collapse events sharing a timestamp (keep last) | yes (App. A) | `--collapse-ts` |
+| Drop crossed quotes | yes | `--drop-crossed` |
+| Drop first/last 10 minutes | yes | `--trim-minutes 10` (samples only; the book still supplies context) |
+| Horizons | 10 clock-time horizons, 0.2..2.0 x stock-specific average price-change time dt = 2.34e7 ms / N | `--horizon-mode clock` (`--n-clock-horizons`, `--clock-step`) |
+| Target | mid(t + h) - mid(t + 10 ms), latency buffer | same (`--latency-ms 10`), in cents |
+| Lookback | 100 updates | `--lookback 100` (default is 50) |
+| Metric | out-of-sample R^2 vs the test-set mean, averaged over horizons | same (the `avg` column) |
+
+Not yet matched: winsorizing at 0.5%/99.5% before z-scoring (we z-score and clip at 10 sigma), separate bid/ask order flow
+inputs (we use OFI, which the paper reports behaves similarly), rolling 1/4/1-week windows (we use whole-day splits), a
+larger LSTM and learning rate 1e-5, and the 115-stock universe. dt is computed from all loaded days.
 
 ## Design decisions
 - **Data:** LOBSTER layout `AskP,AskV,BidP,BidV` x levels; price = dollars x 10,000; empty levels are placeholders
@@ -145,7 +240,10 @@ The raw ITCH files come from NASDAQ's public sample server and are **not include
 (they are several GB each). Check NASDAQ's terms before redistributing any data derived from them.
 
 ## Next steps
-- Test on other days (leave-one-day-out via `--test-day`; note early test days train on later days) and other stocks.
-- Longer training (epochs > 8) to check the level ranking holds once converged.
-- Tune/extend the MLP baseline (more time scales, more epochs) and train the LSTM longer, to pin down how much the LSTM really adds.
-- Other stocks (`itch2lobster --symbol`) to check the result is not Apple-specific.
+- Confidence intervals (e.g. block bootstrap over each test day) and several seeds per day, to separate real gains from noise;
+  the 2019-07-30 test day, where depth did not help at longer horizons, deserves a closer look.
+- Other stocks (`build_days.py --symbol`): the paper's cross-sectional regression predicts higher R^2 for stocks with
+  more order-book updates per price change, e.g. MSFT and CSCO relative to AAPL.
+- Match the remaining protocol differences: winsorizing, separate bid/ask order-flow inputs, rolling windows, the paper's
+  larger LSTM and learning rate.
+- Treat the original-setup results above as a cautionary example: sub-10 ms targets inflated R^2 by roughly 10x.

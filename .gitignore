@@ -2,6 +2,8 @@
 itch_raw/
 data/
 data_synth/
+data_*/
+*.times
 *.gz
 *.part
 *.csv
@@ -17,7 +19,3 @@ __pycache__/
 # ---- logs ----
 *.log
 nohup.out
-github
-.env
-*.token
-.git-credentials

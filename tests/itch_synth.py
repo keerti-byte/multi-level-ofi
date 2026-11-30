@@ -24,18 +24,29 @@ def msg_P(loc, ts, ref, sh, sym, px): return _hdr(b"P", loc, ts) + struct.pack("
 def msg_S(ts): return _hdr(b"S", 0, ts) + b"O"
 
 
-def generate(path, n_events=20000, seed=1, target="AAPL", others=("MSFT", "ZZZZ"), t0_sec=33000, t1_sec=58000, gz=True, drift=True):
+def generate(path, n_events=20000, seed=1, target="AAPL", others=("MSFT", "ZZZZ"), t0_sec=33000, t1_sec=58000, gz=True, drift=True, dup_ts=0.0, cross_prob=0.0):
     """Writes an ITCH stream; returns list of (message_type, payload) needed by the reference."""
     rnd = random.Random(seed)
     syms = {target: 7, **{s: 20 + i for i, s in enumerate(others)}}
     out = [msg_S(0)] + [msg_R(l, s) for s, l in syms.items()]
     live = {s: {} for s in syms}          # sym -> {ref: (side, px, shares)}
     ref = 1000
+    prev_ts = None
     mid = {s: 1_500_000 + 10000 * i for i, s in enumerate(syms)}
     for i in range(n_events):
         ts = int((t0_sec + (t1_sec - t0_sec) * i / n_events) * 1e9)
+        if dup_ts and prev_ts is not None and rnd.random() < dup_ts:
+            ts = prev_ts                     # several book events share one timestamp
+        prev_ts = ts
         s = target if rnd.random() < 0.6 else rnd.choice(others)
         loc, book = syms[s], live[s]
+        if cross_prob and rnd.random() < cross_prob:
+            # a bid above the best ask appears and is deleted 1 ns later -> exactly one crossed row
+            ref += 1
+            out.append(msg_A(loc, ts, ref, b"B", 100, s, mid[s] + 300))
+            out.append(msg_D(loc, ts + 1, ref))
+            prev_ts = ts + 1
+            continue
         r = rnd.random()
         if r < 0.45 or not book:
             ref += 1
@@ -70,9 +81,10 @@ def generate(path, n_events=20000, seed=1, target="AAPL", others=("MSFT", "ZZZZ"
     return blob
 
 
-def reference_rows(blob, symbol="AAPL", levels=10, window=(34200e9, 57600e9), all_day=False, max_messages=0):
+def reference_rows(blob, symbol="AAPL", levels=10, window=(34200e9, 57600e9), all_day=False, max_messages=0,
+                   collapse_ts=False, drop_crossed=False, return_times=False):
     """Independent, deliberately simple reconstruction straight from the spec."""
-    pos, n, loc, orders, rows = 0, 0, None, {}, []
+    pos, n, loc, orders, rows = 0, 0, None, {}, []     # rows: (ts, csv_row, crossed)
     while pos + 2 <= len(blob):
         ln = struct.unpack(">H", blob[pos:pos + 2])[0]; m = blob[pos + 2: pos + 2 + ln]; pos += 2 + ln; n += 1
         if max_messages and n > max_messages: break
@@ -104,8 +116,21 @@ def reference_rows(blob, symbol="AAPL", levels=10, window=(34200e9, 57600e9), al
                 d[px] = d.get(px, 0) + sh
             row = []
             a = sorted(asks.items()); b = sorted(bids.items(), reverse=True)
+            crossed = bool(a) and bool(b) and b[0][0] > a[0][0]
             for l in range(levels):
                 row += list(a[l]) if l < len(a) else [SENT_ASK, 0]
                 row += list(b[l]) if l < len(b) else [SENT_BID, 0]
-            rows.append(",".join(map(str, row)))
-    return rows
+            rows.append((ts, ",".join(map(str, row)), crossed))
+    if collapse_ts:                                    # keep the last row of each run of equal timestamps
+        kept = []
+        for r in rows:
+            if kept and kept[-1][0] == r[0]:
+                kept[-1] = r
+            else:
+                kept.append(r)
+        rows = kept
+    if drop_crossed:
+        rows = [r for r in rows if not r[2]]
+    if return_times:
+        return [r[1] for r in rows], [r[0] for r in rows]
+    return [r[1] for r in rows]

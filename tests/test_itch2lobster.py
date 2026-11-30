@@ -48,3 +48,26 @@ def test_truncated_gz_is_reported(binary, tmp_path):
     data = open(p, "rb").read(); open(p, "wb").write(data[: len(data) // 2])
     r = run(binary, p, str(tmp_path / "o.csv"))
     assert r.returncode == 4 and "truncated" in r.stderr
+
+
+def test_collapse_drop_crossed_and_times_match_reference(binary, tmp_path):
+    # cross_prob adds short-lived crossed quotes; dup_ts makes several events share a timestamp
+    p = str(tmp_path / "x.gz")
+    blob = S.generate(p, n_events=12000, seed=11, drift=False, dup_ts=0.3, cross_prob=0.03)
+    out, tf = str(tmp_path / "o.csv"), str(tmp_path / "o.times")
+    for collapse, crossed in [(False, False), (True, False), (False, True), (True, True)]:
+        extra = ["--times", tf] + (["--collapse-ts"] if collapse else []) + (["--drop-crossed"] if crossed else [])
+        r = run(binary, p, out, *extra)
+        assert r.returncode == 0, r.stderr
+        rows, ts = S.reference_rows(blob, collapse_ts=collapse, drop_crossed=crossed, return_times=True)
+        got = open(out).read().splitlines()
+        got_ts = [int(x) for x in open(tf).read().split()]
+        assert got == rows and got_ts == ts and len(got) == len(got_ts), (collapse, crossed)
+        if collapse:
+            assert len(set(got_ts)) == len(got_ts)             # one row per timestamp
+    # the two options really change the output, and neither empties it
+    base = len(S.reference_rows(blob))
+    no_cross = len(S.reference_rows(blob, drop_crossed=True))
+    collapsed = len(S.reference_rows(blob, collapse_ts=True))
+    both = len(S.reference_rows(blob, collapse_ts=True, drop_crossed=True))
+    assert both > 1000 and no_cross < base - 50 and collapsed < base - 500 and both < collapsed
