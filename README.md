@@ -22,7 +22,7 @@ therefore train on later days). Metric: out-of-sample R^2 against the test-day m
 |---|---|
 | 2019-01-30 | +0.0037 |
 | 2019-03-27 | +0.0051 |
-| 2019-07-30 | **-0.0023** |
+| 2019-07-30 | **-0.0025** (3 seeds: -0.0023, -0.0013, -0.0041) |
 | 2019-10-30 | +0.0015 |
 | 2019-12-30 | +0.0047 |
 | **mean** | **+0.0025** |
@@ -31,14 +31,39 @@ Five-day mean R^2: **LSTM 0.0026 with 1 level, 0.0051 with 10 levels** (about 2x
 (no skill, no gain from depth). By horizon (mean over days; 1 level -> 10 levels): 0.2 dt 0.0010 -> 0.0033,
 1.0 dt 0.0013 -> 0.0041, 2.0 dt 0.0007 -> 0.0038.
 
-- The gain is positive on 4 of 5 days at most horizons and on all 5 days at the three shortest horizons. On 2019-07-30 it is
-  positive at 0.2-0.6 dt and negative at 0.8 dt and beyond (that day was also the weakest in the original setup).
+- The gain is positive on 4 of 5 days at most horizons and on all 5 days at the three shortest horizons. On 2019-07-30
+  it is slightly positive at 0.2-0.6 dt and **negative at every horizon from 0.8 dt on in all three seeds** (0 of 3
+  positive); the ten-level model is also less stable across seeds there (std 0.001-0.003 vs 0.0002-0.001 for one level).
+  That day was also the weakest in the original setup. The cause is unknown (a day-specific regime or a mismatch with
+  the training days are both possible; neither has been tested).
 - Spread across days is large: per-horizon gain std is 0.001 (0.2 dt) to 0.004 (2.0 dt) against a mean of about 0.0025,
-  so the evidence is strongest at short horizons and weak at long ones. One seed per day, no confidence intervals yet.
+  so the evidence is strongest at short horizons and weak at long ones. One seed per day (three for 2019-07-30), no confidence intervals yet.
 - Absolute R^2 is small (about 0.5% with 10 levels). The paper reports about 1.35% for its LSTM at the peak, averaged over
   115 stocks; its AAPL value is not stated in the text (about 1.1% by my reading of its regression table). Our R^2 peaks near
   1.2-1.4 dt and is lower at 2.0 dt, whereas the paper's curve rises to about 2 and then declines; with this noise that
   difference may not be meaningful.
+
+### Other stocks, and the paper's cross-sectional prediction (test day 2019-12-30, one seed each)
+
+Same pipeline and settings for MSFT and CSCO (N = 56,266 and 8,395 mid-price changes/day, vs 124,882 for AAPL; the
+paper's Table 6 lists 59.4k and 9.8k price changes for MSFT and CSCO). Average R^2 over the 10 horizons:
+
+| Stock | LSTM 1 level | LSTM 10 levels | LSTM gain | Linear 1 -> 10 levels | Paper-predicted LSTM R^2* |
+|---|---|---|---|---|---|
+| AAPL | 0.0029 | 0.0076 | +0.0047 | 0.0006 -> 0.0003 | about 0.011 |
+| MSFT | 0.0040 | 0.0116 | +0.0075 | 0.0006 -> 0.0033 | about 0.019 |
+| CSCO | 0.0070 | 0.0300 | +0.0229 | -0.0016 -> 0.0191 | about 0.030 |
+
+\* From the paper's Table 5 regression, R^2 = 0.009 x ln(updates per price change) - 0.009, with the coefficients as printed
+(rounded to one digit, so the predictions are approximate), using the average daily updates and price changes in its Table 6.
+
+- R^2 rises from AAPL to MSFT to CSCO, the order the paper's regression predicts; CSCO matches its prediction, AAPL and MSFT
+  reach about 70% and 60% of theirs on this day. With three stocks and one day each this is suggestive, not a test.
+- The gain from depth grows in the same order, and so does the share a *linear* model captures: about 0% for AAPL, 35% for
+  MSFT and 90% for CSCO. By my arithmetic from the paper's Table 6 the average spread is about 2.1 cents for AAPL, 1.3 for
+  MSFT and 1.1 for CSCO, i.e. CSCO and MSFT are closer to large-tick stocks. The paper argues book volumes are more
+  informative for large-tick stocks; whether tick size explains these differences was not tested here.
+- MSFT's ten-level model is slightly worse than one level at the shortest horizon (0.2 dt) and better from 0.4 dt on.
 
 ### Which processing choices mattered? (test day 2019-12-30)
 
@@ -121,8 +146,6 @@ net (64-32 hidden units) on OFI summed over the last 50 ticks only; `MLP-multi` 
 **Training length check.** All LSTM tables above used an 8-epoch cap. Re-running two test days with up to 20 epochs
 (early stopping, patience 5) raised R^2 slightly and kept the depth gain positive and a little larger:
 
-<<<<<<< HEAD
-=======
 | Test day | Levels | 8 epochs (10 / 20 / 50 ticks) | up to 20 epochs | stopped at |
 |---|---|---|---|---|
 | 2019-12-30 | 1 | 0.0600 / 0.0588 / 0.0512 | identical | epoch 8 (early stop) |
@@ -136,7 +159,6 @@ So the 8-epoch numbers understate LSTM R^2 by roughly 0.002-0.007 (about 4-7%); 
 above); early test days train on later days (blocked cross-validation, not walk-forward). Treat this as a first
 result, not a general finding.
 
->>>>>>> 4cddefd (Paper-style results: clock horizons, latency buffer, five test days)
 ## Pipeline
 
 ```
@@ -242,8 +264,8 @@ The raw ITCH files come from NASDAQ's public sample server and are **not include
 ## Next steps
 - Confidence intervals (e.g. block bootstrap over each test day) and several seeds per day, to separate real gains from noise;
   the 2019-07-30 test day, where depth did not help at longer horizons, deserves a closer look.
-- Other stocks (`build_days.py --symbol`): the paper's cross-sectional regression predicts higher R^2 for stocks with
-  more order-book updates per price change, e.g. MSFT and CSCO relative to AAPL.
+- More stocks and test days: MSFT and CSCO have been run on one test day each; with more stocks the paper's cross-sectional
+  regression (R^2 on log updates per price change, tick size) can actually be fitted.
 - Match the remaining protocol differences: winsorizing, separate bid/ask order-flow inputs, rolling windows, the paper's
   larger LSTM and learning rate.
 - Treat the original-setup results above as a cautionary example: sub-10 ms targets inflated R^2 by roughly 10x.
